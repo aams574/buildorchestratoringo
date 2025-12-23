@@ -16,7 +16,7 @@ import (
 type Worker struct {
 	Name  string
 	Queue queue.Queue
-	Db    store.Store
+	Db    store.Store[task.Task]
 	//Db        map[uuid.UUID]*task.Task
 	Stats     *stats.Stats
 	TaskCount int
@@ -28,14 +28,13 @@ func New(name string, taskDbType string) *Worker {
 		Queue: *queue.New(),
 	}
 
-	var s store.Store
+	var s store.Store[task.Task]
 	var err error
 	switch taskDbType {
 	case "memory":
 		s = store.NewInMemoryTaskStore()
 	case "persistent":
-		filename := fmt.Sprintf("%s_tasks.db", name)
-		s, err = store.NewTaskStore(filename, 0600, "tasks")
+		s, err = store.NewRedisStore[task.Task]()
 	}
 	if err != nil {
 		log.Printf("eunable to create new task store: %v", err)
@@ -51,7 +50,7 @@ func (w *Worker) GetTasks() []*task.Task {
 		return nil
 	}
 
-	return taskList.([]*task.Task)
+	return taskList
 }
 
 func (w *Worker) CollectStats() {
@@ -79,8 +78,8 @@ func (w *Worker) RunTasks() {
 		} else {
 			log.Printf("No tasks to process currently.\n")
 		}
-		log.Println("Sleeping for 10 seconds.")
-		time.Sleep(10 * time.Second)
+		log.Println("Sleeping for 1 seconds.")
+		time.Sleep(1 * time.Second)
 	}
 
 }
@@ -109,7 +108,7 @@ func (w *Worker) runTask() task.DockerResult {
 		return task.DockerResult{Error: msg}
 	}
 
-	taskPersisted := *result.(*task.Task)
+	taskPersisted := *result
 
 	if taskPersisted.State == task.Completed {
 		return w.StopTask(taskPersisted)
@@ -205,7 +204,7 @@ func (w *Worker) updateTasks() {
 		log.Printf("error getting list of tasks: %v", err)
 		return
 	}
-	for _, t := range tasks.([]*task.Task) {
+	for _, t := range tasks {
 		if t.State == task.Running {
 			resp := w.InspectTask(*t)
 			if resp.Error != nil {

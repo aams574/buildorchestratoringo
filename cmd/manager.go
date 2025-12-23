@@ -14,6 +14,8 @@ func init() {
 	managerCmd.Flags().StringSliceP("workers", "w", []string{"localhost:5556"}, "List of workers on which the manager will schedule tasks.")
 	managerCmd.Flags().StringP("scheduler", "s", "epvm", "Name of scheduler to use.")
 	managerCmd.Flags().StringP("dbType", "d", "memory", "Type of datastore to use for events and tasks (\"memory\" or \"persistent\")")
+	managerCmd.Flags().StringP("qType", "q", "rest", "Type of RPC between manager and workers (\"rest\" or \"rabbitmq\")")
+
 }
 
 var managerCmd = &cobra.Command{
@@ -32,9 +34,10 @@ The manager controls the orchestration system and is responsible for:
 		workers, _ := cmd.Flags().GetStringSlice("workers")
 		scheduler, _ := cmd.Flags().GetString("scheduler")
 		dbType, _ := cmd.Flags().GetString("dbType")
+		qType, _ := cmd.Flags().GetString("qType")
 
 		log.Println("Starting manager.")
-		m := manager.New(workers, scheduler, dbType)
+		m := manager.New(workers, scheduler, dbType, qType)
 		api := manager.Api{Address: host, Port: port, Manager: m}
 		go m.ProcessTasks()
 		go m.UpdateTasks()

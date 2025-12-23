@@ -63,7 +63,7 @@ func (a *Api) StopTaskHandler(w http.ResponseWriter, r *http.Request) {
 		Timestamp: time.Now(),
 	}
 	// we need to make a copy so we are not modifying the task in the datastore
-	taskCopy := taskToStop.(*task.Task)
+	taskCopy := taskToStop
 	//taskCopy.State = task.Completed
 	te.Task = *taskCopy
 	a.Manager.AddTask(te)

@@ -18,21 +18,24 @@ import (
 	"github.com/docker/go-connections/nat"
 	"github.com/golang-collections/collections/queue"
 	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 type Manager struct {
 	Pending       queue.Queue
-	TaskDb        store.Store
-	EventDb       store.Store
+	TaskDb        store.Store[task.Task]
+	EventDb       store.Store[task.TaskEvent]
 	Workers       []string
 	WorkerTaskMap map[string][]uuid.UUID
 	TaskWorkerMap map[uuid.UUID]string
 	LastWorker    int
 	WorkerNodes   []*node.Node
 	Scheduler     scheduler.Scheduler
+	WorkerQueue   amqp.Queue
+	WorkerChan    *amqp.Channel
 }
 
-func New(workers []string, schedulerType string, dbType string) *Manager {
+func New(workers []string, schedulerType string, dbType string, qType string) *Manager {
 	workerTaskMap := make(map[string][]uuid.UUID)
 	taskWorkerMap := make(map[uuid.UUID]string)
 
@@ -64,24 +67,52 @@ func New(workers []string, schedulerType string, dbType string) *Manager {
 		Scheduler:     s,
 	}
 
-	var ts store.Store
-	var es store.Store
+	var ts store.Store[task.Task]
+	var es store.Store[task.TaskEvent]
 	var err error
 	switch dbType {
 	case "memory":
 		ts = store.NewInMemoryTaskStore()
 		es = store.NewInMemoryTaskEventStore()
+
 	case "persistent":
-		ts, err = store.NewTaskStore("tasks.db", 0600, "tasks")
-		es, err = store.NewEventStore("events.db", 0600, "events")
+		ts, err = store.NewEtcdStore[task.Task]()
+		if err != nil {
+			log.Fatalf("unable to create task store: %v", err)
+		}
+		es, err = store.NewEtcdStore[task.TaskEvent]()
+		if err != nil {
+			log.Fatalf("unable to create task event store: %v", err)
+		}
 	}
 
-	if err != nil {
-		log.Fatalf("unable to create task store: %v", err)
-	}
-
-	if err != nil {
-		log.Fatalf("unable to create task event store: %v", err)
+	switch qType {
+	case "rabbitmq":
+		log.Println("Using RabbitMQ for RPC between manager and workers")
+		conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+		if err != nil {
+			log.Fatalf("Failed to connect to RabbitMQ: %v", err)
+		}
+		ch, err := conn.Channel()
+		if err != nil {
+			log.Fatalf("Failed to open channel: %v", err)
+		}
+		// Declare queue (idempotent)
+		q, err := ch.QueueDeclare(
+			"jobs", // name
+			true,   // durable
+			false,  // delete when unused
+			false,  // exclusive
+			false,  // no-wait
+			nil,
+		)
+		if err != nil {
+			log.Fatalf("Queue declare failed: %v", err)
+		}
+		m.WorkerQueue = q
+		m.WorkerChan = ch
+	case "rest":
+		log.Println("Using REST for RPC between manager and workers")
 	}
 
 	m.TaskDb = ts
@@ -110,8 +141,8 @@ func (m *Manager) UpdateTasks() {
 		log.Println("Checking for task updates from workers")
 		m.updateTasks()
 		log.Println("Task updates completed")
-		log.Println("Sleeping for 15 seconds")
-		time.Sleep(15 * time.Second)
+		log.Println("Sleeping for 10 seconds")
+		time.Sleep(10 * time.Second)
 	}
 }
 
@@ -145,11 +176,7 @@ func (m *Manager) updateTasks() {
 				log.Printf("[manager] %s", err)
 				continue
 			}
-			taskPersisted, ok := result.(*task.Task)
-			if !ok {
-				log.Printf("cannot convert result %v to task.Task type", result)
-				continue
-			}
+			taskPersisted := result
 
 			if taskPersisted.State != t.State {
 				taskPersisted.State = t.State
@@ -229,6 +256,7 @@ func (m *Manager) restartTask(t *task.Task) {
 	}
 
 	url := fmt.Sprintf("http://%s/tasks", w)
+
 	resp, err := http.Post(url, "application/json", bytes.NewBuffer(data))
 	if err != nil {
 		log.Printf("[manager] Error connecting to %v: %v", w, err)
@@ -298,8 +326,8 @@ func (m *Manager) ProcessTasks() {
 	for {
 		log.Println("Processing any tasks in the queue")
 		m.SendWork()
-		log.Println("Sleeping for 10 seconds")
-		time.Sleep(10 * time.Second)
+		log.Println("Sleeping for 1 seconds")
+		time.Sleep(1 * time.Second)
 	}
 }
 
@@ -328,41 +356,42 @@ func (m *Manager) stopTask(worker string, taskID string) {
 
 func (m *Manager) SendWork() {
 	if m.Pending.Len() > 0 {
+		log.Printf("...Found task in queue. sending to worker")
 		e := m.Pending.Dequeue()
 		te := e.(task.TaskEvent)
 		err := m.EventDb.Put(te.ID.String(), &te)
+		log.Printf("1 Found task in queue. sending to worker")
+		log.Printf("2 Found task in queue. sending to worker")
 		if err != nil {
-			log.Printf("error attempting to store task event %s: %s", te.ID.String(), err)
+			log.Fatalf("error attempting to store task event %s: %s", te.ID.String(), err)
 		}
+		log.Printf("3 Found task in queue. sending to worker")
+
 		log.Printf("Pulled %v off pending queue", te)
 
 		taskWorker, ok := m.TaskWorkerMap[te.Task.ID]
 		if ok {
 			result, err := m.TaskDb.Get(te.Task.ID.String())
 			if err != nil {
-				log.Printf("unable to schedule task: %s", err)
+				log.Fatalf("unable to schedule task: %s", err)
 				return
 			}
 
-			persistedTask, ok := result.(*task.Task)
-			if !ok {
-				log.Printf("unable to convert task to task.Task type")
-				return
-			}
+			persistedTask := result
 
 			if te.State == task.Completed && task.ValidStateTransition(persistedTask.State, te.State) {
 				m.stopTask(taskWorker, te.Task.ID.String())
 				return
 			}
 
-			log.Printf("invalid request: existing task %s is in state %v and cannot transition to the completed state", persistedTask.ID.String(), persistedTask.State)
+			log.Fatalf("invalid request: existing task %s is in state %v and cannot transition to the completed state", persistedTask.ID.String(), persistedTask.State)
 			return
 		}
 
 		t := te.Task
 		w, err := m.SelectWorker(t)
 		if err != nil {
-			log.Printf("error selecting worker for task %s: %v", t.ID, err)
+			log.Fatalf("error selecting worker for task %s: %v", t.ID, err)
 			return
 		}
 
@@ -376,7 +405,7 @@ func (m *Manager) SendWork() {
 
 		data, err := json.Marshal(te)
 		if err != nil {
-			log.Printf("Unable to marshal task object: %v.", t)
+			log.Fatalf("Unable to marshal task object: %v.", t)
 		}
 
 		url := fmt.Sprintf("http://%s/tasks", w.Name)
@@ -392,8 +421,7 @@ func (m *Manager) SendWork() {
 			e := worker.ErrResponse{}
 			err := d.Decode(&e)
 			if err != nil {
-				fmt.Printf("Error decoding response: %s\n", err.Error())
-				return
+				log.Fatalf("Error decoding response: %s\n", err.Error())
 			}
 			log.Printf("Response error (%d): %s", e.HTTPStatusCode, e.Message)
 			return
@@ -402,7 +430,7 @@ func (m *Manager) SendWork() {
 		t = task.Task{}
 		err = d.Decode(&t)
 		if err != nil {
-			fmt.Printf("Error decoding response: %s\n", err.Error())
+			log.Fatalf("Error decoding response: %s\n", err.Error())
 			return
 		}
 		w.TaskCount++
@@ -419,7 +447,7 @@ func (m *Manager) GetTasks() []*task.Task {
 		return nil
 	}
 
-	return taskList.([]*task.Task)
+	return taskList
 }
 
 func (m *Manager) AddTask(te task.TaskEvent) {

@@ -13,12 +13,8 @@ import (
 	"github.com/containers/podman/v6/pkg/bindings/containers"
 	"github.com/containers/podman/v6/pkg/bindings/images"
 	"github.com/containers/podman/v6/pkg/specgen"
-
-	// "github.com/docker/docker/api/types/container"
-	// "github.com/docker/docker/api/types/image"
 	"github.com/docker/go-connections/nat"
 	"github.com/google/uuid"
-	//"github.com/moby/moby/pkg/stdcopy"
 )
 
 type Task struct {
@@ -96,8 +92,7 @@ func NewPodman(c *Config) *Podman {
 	//dc, _ := client.NewClientWithOpts(client.FromEnv)
 	conn, err := bindings.NewConnectionWithIdentity(context.Background(), "ssh://root@localhost/run/podman/podman.sock", "/root/.ssh/id_ed25519", false)
 	if err != nil {
-		fmt.Println(err)
-		os.Exit(1)
+		log.Fatalf("Podman connection failed: %v", err)
 	}
 	return &Podman{
 		Client: conn,
@@ -108,7 +103,6 @@ func NewPodman(c *Config) *Podman {
 type DockerInspectResponse struct {
 	Container *define.InspectContainerData
 	Error     error
-	//Status    string
 }
 
 func (d *Podman) Inspect(container string) DockerInspectResponse {

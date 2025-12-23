@@ -70,7 +70,7 @@ func (a *Api) InspectTaskHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := a.Worker.InspectTask(t.(task.Task))
+	resp := a.Worker.InspectTask(*t)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
@@ -94,7 +94,7 @@ func (a *Api) StopTaskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// we need to make a copy so we are not modifying the task in the datastore
-	taskCopy := *taskToStop.(*task.Task)
+	taskCopy := *taskToStop
 	taskCopy.State = task.Completed
 	a.Worker.AddTask(taskCopy)
 
